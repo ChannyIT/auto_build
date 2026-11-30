@@ -23,6 +23,11 @@ on:
 permissions:
   contents: write
 
+# Hủy lượt build cũ nếu kích hoạt nhiều lần liên tiếp để tránh xung đột Release
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-iris:
     runs-on: ubuntu-latest
@@ -38,30 +43,76 @@ jobs:
           ref: ${{ inputs.iris_ref || 'master' }}
           fetch-depth: 1
 
-      - name: 2. Cài đặt JDK 21 (toolchain cho các Minecraft target cũ)
+      - name: 2. Vá tên miền repo.codemc.org sang repo.codemc.io
+        run: |
+          echo "Các dòng đang dùng repo.codemc.org trước khi vá:"
+          grep -rn "repo\.codemc\.org" . \
+            --exclude-dir=.git \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.groovy" \
+            --include="*.toml" \
+            --include="*.properties" \
+            --include="*.kt" \
+            --include="*.java" \
+            --include="*.xml" || true
+
+          find . -path ./.git -prune -o -type f \
+            \( -name "*.gradle" -o -name "*.gradle.kts" -o -name "*.groovy" -o -name "*.toml" -o -name "*.properties" -o -name "*.kt" -o -name "*.java" -o -name "*.xml" \) \
+            -exec sed -i 's|repo\.codemc\.org|repo.codemc.io|g' {} +
+
+          echo "Kiểm tra lại sau khi vá:"
+          if grep -rn "repo\.codemc\.org" . \
+            --exclude-dir=.git \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.groovy" \
+            --include="*.toml" \
+            --include="*.properties" \
+            --include="*.kt" \
+            --include="*.java" \
+            --include="*.xml"; then
+            echo "::error::Vẫn còn file tham chiếu tới repo.codemc.org!"
+            exit 1
+          else
+            echo "OK: Đã thay thế toàn bộ repo.codemc.org sang repo.codemc.io."
+          fi
+
+          echo "Kiểm tra kết nối tới repo.codemc.io:"
+          if curl -fsSI -L --max-time 15 "https://repo.codemc.io/repository/maven-public/" >/dev/null; then
+            echo "OK: repo.codemc.io phản hồi bình thường."
+          else
+            echo "::warning::repo.codemc.io không phản hồi HTTP 2xx, tiếp tục thử build..."
+          fi
+
+      - name: 3. Cài đặt JDK 21 (toolchain cho các Minecraft target cũ)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: 3. Cài đặt JDK 25 (BẮT BUỘC — Gradle phải chạy trên Java 25)
+      - name: 4. Cài đặt JDK 25 (BẮT BUỘC — Gradle phải chạy trên Java 25)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '25'
 
-      - name: 4. Kích hoạt bộ nhớ đệm Gradle
+      - name: 5. Kích hoạt bộ nhớ đệm Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
 
-      - name: 5. Đọc thông tin phiên bản và Build (packed Bukkit plugin)
+      - name: 6. Đọc thông tin phiên bản và Build (packed Bukkit plugin)
         id: build_plugin
         run: |
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
 
+          java -version
+
           # Lấy version chính xác từ file gradle.properties của Iris
-          VERSION=$(grep -E '^irisVersion\s*=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          VERSION=$(grep -E '^irisVersion\s*=' gradle.properties | head -n 1 | cut -d'=' -f2 | tr -d '\r\n\t "' | tr -d "'")
+          VERSION="${VERSION#v}"
           SHORT_SHA=$(git rev-parse --short=8 HEAD)
           FULL_SHA=$(git rev-parse HEAD)
 
@@ -79,41 +130,18 @@ jobs:
           # Task buildBukkit = packedJar + verifyBukkitArtifact + toàn bộ check
           # (module :core, :spi và 2 NMS adapter Paperweight v26_2_R1 / v26_3_R1).
           #
-          # --no-parallel là BẮT BUỘC: gradle.properties của Iris bật org.gradle.parallel=true.
-          # Khi chạy song song, task :jar (root) resolve ':adapters:bukkit:nms:v26_2_R1:compileClasspath'
-          # để ProGuard shrink, đồng thời task khác cũng resolve cùng configuration đó →
-          # Gradle 9 abort với:
-          #   "Resolution of the configuration ... was attempted without an exclusive lock."
-          # Đây là bug của build script upstream (upstream CI chỉ build jar modded, không build
-          # đường Bukkit nên không gặp). Đã tái hiện và xác nhận: --no-parallel là fix.
-          #
-          # -x test là BẮT BUỘC: task check kéo theo unit test của module :core, và bộ test này
-          # FAIL trên chính HEAD của upstream, không liên quan tới workflow:
-          #   1) NoiseSeedCohesionTest.allStylesRetainPinnedSamples — so sánh hash noise đã pin
-          #      cứng (5059606393854142913) nhưng code hiện tại ra 3659164368724912644.
-          #      Đã thử cả VolmLib master-SNAPSHOT trên JitPack LẪN checkout source VolmLib
-          #      master — cả hai ra cùng hash, nên đây là test cũ chưa được cập nhật, không phải
-          #      do chọn sai phiên bản VolmLib.
-          #   2) MatterGeneratorConcurrencyTest / PregenCacheConcurrencyTest — test đồng thời
-          #      dùng timeout 5-10s, fail tùy tải máy (mỗi lần chạy fail tập khác nhau).
-          # Việc này chỉ là kiểm tra lúc phát triển; upstream CI cũng KHÔNG chạy các test này
-          # (release.json đặt platform=modded nên upstream chỉ build jar modded).
-          # Quan trọng: -x test KHÔNG bỏ các task verifyBukkitArtifact, verifyDistributionPackaging,
-          # verifyGenerationBuildRevision, verifyNativeClassBoundary, verifyLoggingPolicy hay
-          # purity ratchet — toàn bộ kiểm tra đóng gói artifact vẫn chạy đầy đủ.
-          #
-          # -Dorg.gradle.jvmargs / --max-workers: giống hệt workflow Release của upstream,
-          # vì Paperweight decompile + ProGuard shrink rất ngốn RAM.
-          # -PuseLocalVolmLib=false: dùng VolmLib master-SNAPSHOT đã publish trên JitPack
-          # (đúng như tài liệu trong gradle/volmlib-resolution.settings.gradle).
-          ./gradlew buildBukkit -x test --no-daemon --no-parallel --max-workers=2 \
+          # --no-parallel: tránh lỗi Gradle 9 abort do giải quyết cùng configuration không có exclusive lock.
+          # -x test: bỏ qua unit test của :core (không ảnh hưởng các task verifyBukkitArtifact / packaging).
+          # -Dorg.gradle.jvmargs / --max-workers: giới hạn RAM cho Paperweight decompile + ProGuard shrink.
+          # -PuseLocalVolmLib=false: dùng VolmLib master-SNAPSHOT đã publish trên JitPack.
+          ./gradlew buildBukkit -x test --no-daemon --no-parallel --max-workers=2 --stacktrace \
             '-Dorg.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8' \
             -PuseLocalVolmLib=false
 
           echo "Danh sách file .jar sinh ra tại build/libs/:"
           ls -lh build/libs/
 
-      - name: 6. Tải file .jar chuẩn lên mục Artifacts (Lưu 30 ngày)
+      - name: 7. Tải file .jar chuẩn lên mục Artifacts (Lưu 30 ngày)
         uses: actions/upload-artifact@v4
         with:
           name: Iris-${{ steps.build_plugin.outputs.version }}-${{ steps.build_plugin.outputs.short_sha }}
@@ -123,16 +151,19 @@ jobs:
             build/libs/*.jar
             !build/libs/*-plain.jar
             !build/libs/*-dev.jar
+            !build/libs/*-dev-all.jar
+            !build/libs/*-unmapped.jar
             !build/libs/*-sources.jar
             !build/libs/*-javadoc.jar
           if-no-files-found: error
           retention-days: 30
 
-      - name: 7. Tự động xuất bản Release kèm file .jar trong Repo của bạn
+      - name: 8. Tự động xuất bản Release kèm file .jar trong Repo của bạn
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.build_plugin.outputs.version }}-${{ steps.build_plugin.outputs.short_sha }}
           name: "Iris v${{ steps.build_plugin.outputs.version }} (${{ steps.build_plugin.outputs.short_sha }})"
+          make_latest: true
           body: |
             - **Phiên bản Iris:** `${{ steps.build_plugin.outputs.version }}`
             - **Nhánh / Ref:** `${{ inputs.iris_ref || 'master' }}`
@@ -141,5 +172,7 @@ jobs:
             build/libs/*.jar
             !build/libs/*-plain.jar
             !build/libs/*-dev.jar
+            !build/libs/*-dev-all.jar
+            !build/libs/*-unmapped.jar
             !build/libs/*-sources.jar
             !build/libs/*-javadoc.jar
