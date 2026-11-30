@@ -23,6 +23,11 @@ on:
 permissions:
   contents: write
 
+# Hủy lượt chạy cũ nếu kích hoạt nhiều lần liên tiếp
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-oraxen:
     runs-on: ubuntu-latest
@@ -35,7 +40,40 @@ jobs:
           ref: ${{ inputs.oraxen_ref || 'master' }}
           fetch-depth: 1
 
-      - name: 2. Cài đặt JDK (JDK 21 chạy Gradle Daemon + JDK 25 cho Toolchain)
+      - name: 2. Vá tên miền repo.codemc.org sang repo.codemc.io
+        run: |
+          echo "Các dòng đang dùng repo.codemc.org trước khi vá:"
+          grep -rn "repo\.codemc\.org" . \
+            --exclude-dir=.git \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.toml" \
+            --include="*.properties" \
+            --include="*.kt" \
+            --include="*.java" \
+            --include="*.xml" || true
+
+          find . -path ./.git -prune -o -type f \
+            \( -name "*.gradle" -o -name "*.gradle.kts" -o -name "*.toml" -o -name "*.properties" -o -name "*.kt" -o -name "*.java" -o -name "*.xml" \) \
+            -exec sed -i 's|repo\.codemc\.org|repo.codemc.io|g' {} +
+
+          echo "Kiểm tra lại sau khi vá:"
+          if grep -rn "repo\.codemc\.org" . \
+            --exclude-dir=.git \
+            --include="*.gradle" \
+            --include="*.gradle.kts" \
+            --include="*.toml" \
+            --include="*.properties" \
+            --include="*.kt" \
+            --include="*.java" \
+            --include="*.xml"; then
+            echo "LỖI: Vẫn còn file tham chiếu tới repo.codemc.org!"
+            exit 1
+          else
+            echo "OK: Đã thay thế toàn bộ sang repo.codemc.io."
+          fi
+
+      - name: 3. Cài đặt JDK (JDK 21 chạy Gradle Daemon + JDK 25 cho Toolchain)
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -43,53 +81,74 @@ jobs:
             25
             21
 
-      - name: 3. Kích hoạt bộ nhớ đệm Gradle & Paperweight NMS
+      - name: 4. Kích hoạt bộ nhớ đệm Gradle & Paperweight NMS
         uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
 
-      - name: 4. Đọc thông tin phiên bản và Build (reobfJar + shadowJar)
+      - name: 5. Đọc thông tin phiên bản và Build (reobfJar + shadowJar)
         id: build_plugin
         run: |
+          sed -i 's/\r$//' gradlew
           chmod +x gradlew
 
-          # Lấy version chính xác từ file gradle.properties của Oraxen
-          VERSION=$(grep -E '^version\s*=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
           SHORT_SHA=$(git rev-parse --short HEAD)
           FULL_SHA=$(git rev-parse HEAD)
 
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "short_sha=$SHORT_SHA" >> $GITHUB_OUTPUT
-          echo "full_sha=$FULL_SHA" >> $GITHUB_OUTPUT
+          # Lớp 1: Hỏi trực tiếp Gradle để lấy version chuẩn xác nhất
+          VERSION=$(./gradlew properties -q --no-daemon 2>/dev/null | awk '/^version:/ {print $2; exit}' | tr -d '\r\n\t "' | tr -d "'")
+
+          # Lớp 2: Dự phòng từ gradle.properties
+          if [ -z "$VERSION" ] || [ "$VERSION" = "unspecified" ]; then
+            VERSION=$(grep -E '^(version|pluginVersion|oraxenVersion)\s*=' gradle.properties 2>/dev/null | head -n 1 | cut -d'=' -f2 | tr -d '\r\n\t "' | tr -d "'")
+          fi
+
+          # Lớp 3: Dự phòng từ build.gradle hoặc build.gradle.kts
+          if [ -z "$VERSION" ] || [ "$VERSION" = "unspecified" ]; then
+            VERSION=$(grep -E '^\s*version\s*(=|\s)\s*['\''"][^'\''"]+['\''"]' build.gradle build.gradle.kts 2>/dev/null | head -n 1 | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/" | tr -d '\r\n\t ')
+          fi
+
+          # Dự phòng cuối cùng nếu không tìm thấy
+          if [ -z "$VERSION" ] || [ "$VERSION" = "unspecified" ]; then
+            VERSION="dev"
+          fi
+
+          # Bỏ chữ "v" ở đầu (nếu có) để tránh trùng thành "vv..."
+          VERSION="${VERSION#v}"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
 
           echo "Đang build Oraxen v${VERSION} (Commit: ${SHORT_SHA})..."
 
-          # Chạy task build (bao gồm reobfJar của các module NMS và shadowJar ở root)
-          # Bỏ qua unit test (-x test) để tăng tốc độ và tránh lỗi môi trường giả lập
-          ./gradlew build -x test --no-daemon
+          # Chạy task build, bỏ qua unit test để tăng tốc
+          ./gradlew build -x test --no-daemon --stacktrace
 
           echo "Danh sách file .jar sinh ra tại build/libs/:"
           ls -lh build/libs/
 
-      - name: 5. Tải file .jar chuẩn lên mục Artifacts (Lưu 30 ngày)
+      - name: 6. Tải file .jar chuẩn lên mục Artifacts (Lưu 30 ngày)
         uses: actions/upload-artifact@v4
         with:
           name: Oraxen-${{ steps.build_plugin.outputs.version }}-${{ steps.build_plugin.outputs.short_sha }}
-          # Chỉ lấy file .jar đã đóng gói ở thư mục build/libs gốc, loại bỏ các file phụ
           path: |
             build/libs/*.jar
             !build/libs/*-plain.jar
             !build/libs/*-dev.jar
+            !build/libs/*-dev-all.jar
+            !build/libs/*-unmapped.jar
             !build/libs/*-sources.jar
             !build/libs/*-javadoc.jar
           if-no-files-found: error
           retention-days: 30
 
-      - name: 6. Tự động xuất bản Release kèm file .jar trong Repo của bạn
+      - name: 7. Tự động xuất bản Release kèm file .jar trong Repo của bạn
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.build_plugin.outputs.version }}-${{ steps.build_plugin.outputs.short_sha }}
           name: "Oraxen v${{ steps.build_plugin.outputs.version }} (${{ steps.build_plugin.outputs.short_sha }})"
+          make_latest: true
           body: |
             - **Phiên bản Oraxen:** `${{ steps.build_plugin.outputs.version }}`
             - **Nhánh / Ref:** `${{ inputs.oraxen_ref || 'master' }}`
@@ -98,5 +157,7 @@ jobs:
             build/libs/*.jar
             !build/libs/*-plain.jar
             !build/libs/*-dev.jar
+            !build/libs/*-dev-all.jar
+            !build/libs/*-unmapped.jar
             !build/libs/*-sources.jar
             !build/libs/*-javadoc.jar
